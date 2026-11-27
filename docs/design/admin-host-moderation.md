@@ -104,6 +104,7 @@ through a [packet capture](admin-host-packets.md).
 | Kick message delivered | The kicked client got the message twice and the quit packet (0xA4), then the socket closed 0.5 s later |
 | Kick mark | A second character (an ordinary player account) kicked with `mark=true`, watched by LabChar: the watcher got the kicked line in the system window and the centre of the screen once, and the ghost model (0xDB, 1676) at once and every 3 s after, 21 in all; they stopped when Core removed the character 60 s later. `force` with `mark` refused |
 | Kick mark, player arriving later | Watcher moved next to the kicked character 6 s after the kick: ghost packets for it arrived within 3.5 s |
+| Kick mark on a retail client (test server, b24af87) | A retail 1.127 client watched a second character kicked with `mark=true`: the kicked line and the ghost showed, and Core removed the character 61 s later. The kicked client got the kick message and the quit packet |
 | Ghost on a retail client (packet.send, before the op existed) | Another player's figure drawn as a dark spectre, keeping its nameplate, guild line, shield and sword; Core removed it 60 s after a plain kick |
 | Refusals | Announce: an unknown style, a blank message, `realm=4`. Mute: no `muted`, both `name` and `account`, an unknown account. Kick: a character or account not online. Close: an account with no appeal |
 | Audit | One line per kick, mute, announce and close |
@@ -111,6 +112,5 @@ through a [packet capture](admin-host-packets.md).
 Not tested: a real client (the `window` and `confirm` styles show as a window and a dialog there), a
 plain kick at the character screen, the appeal row's deletion at the periodic save, a forced kick of
 a dead player (the release), and a forced kick of a frozen client in a soft link death (the headless
-client keeps sending positions, so it can't reproduce one). The kick mark itself, made by the op, on a
-retail client (the ghost was seen there only from `packet.send`), and a retail player arriving
-during the mark (the headless client doesn't ask the server for figures, so it never had one).
+client keeps sending positions, so it can't reproduce one). A retail player arriving during the mark
+(the headless client doesn't ask the server for figures, so it never had one).
