@@ -106,11 +106,13 @@ through a [packet capture](admin-host-packets.md).
 | Kick mark, player arriving later | Watcher moved next to the kicked character 6 s after the kick: ghost packets for it arrived within 3.5 s |
 | Kick mark on a retail client (test server, b24af87) | A retail 1.127 client watched a second character kicked with `mark=true`: the kicked line and the ghost showed, and Core removed the character 61 s later. The kicked client got the kick message and the quit packet |
 | Ghost on a retail client (packet.send, before the op existed) | Another player's figure drawn as a dark spectre, keeping its nameplate, guild line, shield and sword; Core removed it 60 s after a plain kick |
+| Retail player arriving during the mark (test server, 2026-11-29) | A second character was kicked with `mark=true` while the retail watcher was 6,442 units away (`0 player(s) in view`). The watcher ran back and saw the ghost, and Core removed the character 60 s after the kick |
+| Forced kick of a frozen client (test server, 2026-11-29) | The headless client's process was paused (SIGSTOP). After 5 s Core started a soft link death and the player stayed `Playing`. `force=true` removed it at once (`player.Delete()`, "just disconnected"), and the retail watcher saw it vanish. Unlike the retail freeze, a paused process sends nothing at all |
+| Forced kick of a dead player (2026-12-06) | LabChar killed (`alive: false`), then `force=true`: `removed: true`, and the saved row was at the bind point (x 574797, y 530161; it had been 581900, 581700), with `DeathCount` 0 → 1. So the release came before the save |
+| Appeal row at the periodic save (2026-12-06) | An appeal made in game was in the `appeal` table after the next save (Core logged `appeals: 1`). `appeal.close` for the offline player (`playerTold: false`) emptied `appeal.list` at once, but the row stayed until the following save (`appeals: 0`), when it was deleted |
+| Kick at the character screen on a retail client (test server, 2026-12-07) | A retail 1.127 client was kicked by account twice: once at realm select, once just before reaching the Midgard character list. Both times the server reported `state: CharScreen` and closed the socket 0.5 s later, and the client showed nothing. It went on to show the character list. It noticed only on its next request: choosing a realm quit to Windows, and Play showed an error dialog after a pause. The retail client doesn't watch the connection on these screens, so the close delay changes nothing there. It is kept so that every kick takes the same path |
 | Refusals | Announce: an unknown style, a blank message, `realm=4`. Mute: no `muted`, both `name` and `account`, an unknown account. Kick: a character or account not online. Close: an account with no appeal |
 | Audit | One line per kick, mute, announce and close |
 
-Not tested: a real client (the `window` and `confirm` styles show as a window and a dialog there), a
-plain kick at the character screen, the appeal row's deletion at the periodic save, a forced kick of
-a dead player (the release), and a forced kick of a frozen client in a soft link death (the headless
-client keeps sending positions, so it can't reproduce one). A retail player arriving during the mark
-(the headless client doesn't ask the server for figures, so it never had one).
+Not tested: a real client for the `window` and `confirm` styles (they show as a window and a dialog
+there).

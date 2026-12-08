@@ -1260,7 +1260,9 @@ namespace OpenDaocTools.Scripts
                 c.Out.SendPlayerQuit(true);
             }
 
-            if (p != null && !linkDead)
+            // Core sends queued packets at the end of the tick, so close later to let them go out. The character
+            // screen takes the same path; there the retail client notices the close only when it next sends.
+            if (!linkDead)
                 new ECSGameTimer(p, _ => { CloseKicked(c, p, force, inWorld, mark); return 0; }, KickCloseDelayMs);
             else
                 CloseKicked(c, p, force, inWorld, mark);

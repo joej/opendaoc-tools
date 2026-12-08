@@ -8,6 +8,16 @@ server. The pieces here aim to be generic instead: they work against any
 OpenDAoC server given its address and your credentials, because OpenDAoC accounts are per-server
 (there is no central account system).
 
+Each tool here is for one of three audiences:
+
+- **Operators** running a server: the admin host, account management, database care.
+- **Players** of a server: status and Herald views (planned).
+- **Developers and testers** working against a server: lab probes, test-only packet tools, navmesh
+  building.
+
+Tools that run in the game client, such as asset viewers and editors, live with the client they
+serve rather than here.
+
 ## Contents so far
 
 - [`docs/research/ops-tooling-inventory.md`](docs/research/ops-tooling-inventory.md) — survey of
@@ -56,4 +66,5 @@ be shared with the ecosystem.
 
 ## Status
 
-Early scaffolding. Not yet published or released.
+In active development; no releases yet. The admin host is tested on a lab server and runs on a test
+server; it isn't yet used on a live shard.
