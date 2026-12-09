@@ -11,7 +11,7 @@
 // admin-pending.json next to the socket. Moving a player and setting money: docs/design/admin-host-move-money.md.
 // Revive, items and level: docs/design/admin-host-revive-items-level.md. Admin spawns (NPCs, boats,
 // rams; never saved): docs/design/admin-host-spawns.md. Kick, mute, announcements and the appeal
-// queue: docs/design/admin-host-moderation.md.
+// queue: docs/design/admin-host-moderation.md. Privilege level: docs/design/admin-host-privilege.md.
 //
 // Test-only ops live in their own files (server-scripts/admin-host-test/), installed only on test
 // servers. Each is a part of this partial class and adds its ops through AddOps; without one, the
@@ -355,6 +355,7 @@ namespace OpenDaocTools.Scripts
             ["cache.reload"] = new OpSpec { Run = CacheReload },
             ["player.kick"] = new OpSpec { Run = PlayerKick },
             ["player.mute"] = new OpSpec { Run = PlayerMute },
+            ["player.priv.set"] = new OpSpec { Run = PlayerPrivSet },
             ["server.announce"] = new OpSpec { Run = ServerAnnounce },
             ["appeal.list"] = new OpSpec { Run = AppealList },
             ["appeal.close"] = new OpSpec { Run = AppealClose },
@@ -436,6 +437,8 @@ namespace OpenDaocTools.Scripts
             {
                 ["name"] = p.Name,
                 ["account"] = p.Client?.Account?.Name,
+                ["privLevel"] = (int?) p.Client?.Account?.PrivLevel,
+                ["stealthed"] = p.IsStealthed,
                 ["level"] = (int) p.Level,
                 ["class"] = p.CharacterClass?.Name,
                 ["realm"] = RealmName(p.Realm),
@@ -1417,6 +1420,74 @@ namespace OpenDaocTools.Scripts
             ["name"] = p?.Name,
             ["characterMuted"] = p?.IsMuted,
         };
+
+        // An account's privilege level, as /plvl <level> <name>: 1 player, 2 GM, 3 admin. name (any saved
+        // character, online or not) or account; a reason is required; 3 also needs confirm=true. The level
+        // belongs to the account, so it covers every character on it.
+        private static object PlayerPrivSet(Request req)
+        {
+            int level = IntArg(req, "level");
+            if (level is < 1 or > 3)
+                throw new OpError("invalid", "level must be 1 (player), 2 (GM) or 3 (admin)");
+            string reason = StringArg(req, "reason").Trim();
+            if (reason.Length == 0)
+                throw new OpError("bad_request", "args.reason is empty");
+            if (level == 3 && !BoolArg(req, "confirm", false))
+                throw new OpError("confirm_required", "level 3 gives every admin command in game: repeat with confirm=true");
+
+            string name = OptStringArg(req, "name"), accountName = OptStringArg(req, "account");
+            if ((name == null) == (accountName == null))
+                throw new OpError("bad_request", "give args.name (a character) or args.account (an account name)");
+            if (name != null)
+                accountName = (InWorld(name)?.Client?.Account?.Name)
+                    ?? DOLDB<DbCoreCharacter>.SelectObject(DB.Column("Name").IsEqualTo(name))?.AccountName
+                    ?? throw new OpError("not_found", "no character named " + name);
+
+            GameClient client = null;
+            try { client = ClientService.Instance.GetClientFromAccountName(accountName); }
+            catch (NullReferenceException) { }
+            // A logged-in account's object is the one Core reads and saves: change that one, never a second copy.
+            DbAccount account = client?.Account ?? GameServer.Database.FindObjectByKey<DbAccount>(accountName)
+                ?? throw new OpError("not_found", "no account " + accountName);
+            GamePlayer p = client?.Player;
+            bool inWorld = p != null && p.EnteredGame && p.ObjectState == GameObject.eObjectState.Active;
+
+            int before = (int) account.PrivLevel;
+            var info = new Dictionary<string, object>
+            {
+                ["account"] = account.Name, ["name"] = inWorld ? p.Name : null, ["inWorld"] = inWorld,
+            };
+            var beforeInfo = new Dictionary<string, object>(info) { ["level"] = before };
+            bool changed = before != level;
+            bool unstealthed = false;
+            if (changed)
+            {
+                account.PrivLevel = (uint) level;
+                GameServer.Database.SaveObject(account);
+                if (inWorld)
+                {
+                    // What /plvl means to refresh (it refreshes the issuer instead): resend the objects in view,
+                    // and the equipment, so the character doesn't show without it.
+                    p.PlayerObjectCache.Clear();
+                    p.BroadcastEquipmentUpdate();
+                    // Core stealths staff only when they enter the world; a demoted one would stay hidden.
+                    if (level == 1 && p.IsStealthed)
+                    {
+                        p.Stealth(false);
+                        unstealthed = true;
+                    }
+                    p.Out.SendMessage(Staff(req) + " has changed your account's privilege level to " + level + "!",
+                        eChatType.CT_Staff, eChatLoc.CL_SystemWindow);
+                }
+            }
+
+            var after = new Dictionary<string, object>(info)
+            {
+                ["level"] = level, ["changed"] = changed, ["unstealthed"] = unstealthed, ["reason"] = reason,
+            };
+            Audit(req, beforeInfo, after, after);
+            return after;
+        }
 
         // style: log (system window, the default), send (chat window), center (middle of the screen),
         // window (a text window) or confirm (a dialog box). Optional realm (1 to 3) and region filters.

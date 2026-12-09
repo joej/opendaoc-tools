@@ -37,8 +37,9 @@ serve rather than here.
   [docs/design/admin-host-queued-edits.md](docs/design/admin-host-queued-edits.md),
   [docs/design/admin-host-move-money.md](docs/design/admin-host-move-money.md),
   [docs/design/admin-host-revive-items-level.md](docs/design/admin-host-revive-items-level.md),
-  [docs/design/admin-host-spawns.md](docs/design/admin-host-spawns.md) and
-  [docs/design/admin-host-moderation.md](docs/design/admin-host-moderation.md).
+  [docs/design/admin-host-spawns.md](docs/design/admin-host-spawns.md),
+  [docs/design/admin-host-moderation.md](docs/design/admin-host-moderation.md) and
+  [docs/design/admin-host-privilege.md](docs/design/admin-host-privilege.md).
 - [`server-scripts/admin-host-test/`](server-scripts/admin-host-test/) — `AdminHostPackets.cs`, for
   test servers only: adds packet capture to the admin host (every packet one account sends and
   receives, chat included, for a set time) and sends a crafted server packet to an online player. Design and test results:
