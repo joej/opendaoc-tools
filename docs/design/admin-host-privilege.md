@@ -42,4 +42,11 @@ stealth too: the op can't tell the two apart.
 | Online, 2 → 1 | `unstealthed: true`; `player.get`: `privLevel` 1, `stealthed` false |
 | Online, 1 → 3 with `confirm=true` | `player.get`: `privLevel` 3; account row 3 after logout |
 
-Not tested: what a retail client shows to the player and to others when the level changes.
+## Tested (retail client, test server, 2026-12-10)
+
+| Test | Result |
+|---|---|
+| A GM in the world, stealthed, set to 1 | The staff line arrived; the character was no longer stealthed; with a heavy backpack the player was at once "encumbered", as Core slows only players (`MaxSpeedCalculator`), so the new level was live without a relog |
+| Set back to 2 | The staff line arrived; the character stayed visible until the next login |
+
+Not tested: what other players see when the level changes.
