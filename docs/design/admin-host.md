@@ -104,8 +104,9 @@ fields copy their property when their class loads, so `Properties.Refresh()` nev
   Changing an appeal's status: still to do.
 - Setting an account's privilege level since 2026-12-09 ([privilege level](admin-host-privilege.md)).
 - Objects for client tests: NPCs, boats and rams since 2026-11-25 ([spawns](admin-host-spawns.md)).
-  Other siege weapons, a casting mob and pets: still to do. Packet capture: a separate test-only
-  script, [admin-host-packets.md](admin-host-packets.md). Sending a crafted packet: the same script.
+  Other siege weapons, a casting mob and pets: still to do. Packet capture, with a notice to the player:
+  since 2026-12-10 ([packets](admin-host-packets.md)). Sending a crafted packet: a separate test-only
+  script, same doc.
 - The HTTP front for web tools, and any non-loopback access.
 - Staging-diff apply (gap 3).
 

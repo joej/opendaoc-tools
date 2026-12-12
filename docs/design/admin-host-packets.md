@@ -1,4 +1,4 @@
-# Admin host: packet capture and sending, for test servers only (design and test results, 2026-11-25)
+# Admin host: packet capture, and sending for test servers (design and test results, 2026-11-25; capture in production since 2026-12-10)
 
 Follows [spawns, boats and rams](admin-host-spawns.md). A client test usually needs to see what the
 client sends back, not only what the server sent. A capture records every packet one account sends
@@ -11,22 +11,46 @@ the client answers, and with what. Any undecoded opcode can be tested this way, 
 layout before a client implements it.
 
 A capture shows everything the player sends, including chat and whispers. In the lab test the
-capture held `&say capturetest` as typed. A crafted packet can crash or disconnect the client. So the
-ops are in their own file,
+capture held `&say capturetest` as typed. Capture is part of `AdminHost.cs`, on the conditions in
+[Telling the player](#telling-the-player): the shard's terms of use say that traffic may be logged
+for diagnostics, and the player is told while a capture runs.
+
+A crafted packet can crash or disconnect the client, so `packet.send` is in its own file,
 [`server-scripts/admin-host-test/AdminHostPackets.cs`](../../server-scripts/admin-host-test/AdminHostPackets.cs),
-which goes only on test servers. `AdminHost.cs` on its own has no capture ops.
+which goes only on test servers.
+
+## Telling the player
+
+Players connect to a server someone else owns and runs. A shard that installs `AdminHost.cs` should
+say so in its terms of use, including that their traffic may be logged for diagnostics or tests.
+On top of that, the player is told while a capture of their account runs:
+
+- when the capture starts, if they are in the world, else when they enter it: "Your connection is
+  being logged by staff for diagnostics.", in the middle of the screen and in the system window;
+- again at each world entry while it runs (a capture outlasts a relog);
+- when it ends, if they are still in the world: "Diagnostic logging of your connection has ended."
+
+The notice names nobody: "staff", not the actor's login. Each notice writes an audit line
+(`packet.capture.notice`, with the capture id, account, character and `start` or `end`).
+
+A capture started before login records the login and the character screen before the player can be
+told; the terms of use cover that part.
+
+`notify=false` skips the notices. It is meant for headless test clients, with nobody to read them;
+the start's audit line records it, and `packet.capture.list` shows `notify` for each capture.
 
 ## How it fits into the host
 
-Core compiles every file in `scripts/` into one assembly, so `AdminHostPackets.cs` is another part
-of `AdminHost`'s partial class. `AdminHost.cs` declares two partial methods:
+The `packet.capture.*` ops are in `AdminHost.cs`. Core compiles every file in `scripts/` into one
+assembly, so `AdminHostPackets.cs` is another part of `AdminHost`'s partial class. `AdminHost.cs`
+declares two partial methods:
 
 - `AddOps`, which it calls at startup before it listens;
 - `StopExtras`, which it calls at shutdown.
 
-Without the test-only file those calls compile to nothing; with it, `AddOps` registers the
-`packet.capture.*` ops. The host logs a warning that names the test-only ops it loaded. An unknown op's
-error also lists every op the host knows, so a client can tell whether capture is installed.
+Without the test-only file those calls compile to nothing; with it, `AddOps` registers `packet.send`.
+The host logs a warning that names the test-only ops it loaded. An unknown op's error also lists
+every op the host knows, so a client can tell whether `packet.send` is installed.
 
 Install: copy `AdminHostPackets.cs` next to `AdminHost.cs` in the server's `scripts/` folder, then
 restart. To remove it, delete the file and restart.
@@ -35,12 +59,12 @@ restart. To remove it, delete the file and restart.
 
 | Op | Args | What it does |
 |---|---|---|
-| `packet.capture.start` | `name` (an online player) or `account`, optional `seconds` (60, 1 to 900), `max` (5000 lines, up to 20000) | Starts a capture; returns its id (`c-` plus 8 hex digits) and end time |
+| `packet.capture.start` | `name` (an online player) or `account`, optional `seconds` (60, 1 to 900), `max` (5000 lines, up to 20000), `notify` (true) | Starts a capture; returns its id (`c-` plus 8 hex digits), end time, and `noticeSent` (true if the player was in the world and told at once) |
 | `packet.capture.get` | `id`, optional `from` (0), `limit` (500, up to 5000), `dir` (`C>S`, `S>C` or `EVT`), `opcode` (hex) | Packets from line `from` on, filtered, and `next` to continue from |
 | `packet.capture.stop` | `id` | Stops it early; `changed: false` if it had already stopped |
 | `packet.capture.list` | | Every stored capture, and whether Core is tracing at all (`traceOn`) |
 | `packet.capture.delete` | `id`, or `all=true` | Stops and forgets it |
-| `packet.send` | `name` (an online player), `opcode` (hex), optional `body` (hex, up to 4096 bytes), `udp`, `capture` (a capture id) | Sends one server packet; returns the opcode, its name if Core has one, the length and the transport |
+| `packet.send` (test servers only) | `name` (an online player), `opcode` (hex), optional `body` (hex, up to 4096 bytes), `udp`, `capture` (a capture id) | Sends one server packet; returns the opcode, its name if Core has one, the length and the transport |
 
 Each packet comes back as `n`, `time`, `connection`, `dir`, `transport` (TCP or UDP), `opcode`,
 `name`, `length` and `body` (hex). The name is Core's own (`eServerPackets` for S>C,
@@ -89,7 +113,7 @@ arrive a moment after the packet. Core's `IsTraceEnabled` then reads false again
 formatting packets.
 
 While the rule is on, Core formats every client's packets, not only the captured account's. That costs
-CPU on a busy server, which a test server can afford. A reload of `logconfig.xml` drops the rule; the
+CPU on a busy server, so keep captures short there (`seconds` defaults to 60). A reload of `logconfig.xml` drops the rule; the
 next `start` adds it back, and `packet.capture.list` shows `traceOn: false` in the meantime.
 
 ## Tested (2026-11-25, Core `0ac41d443`)
@@ -111,5 +135,18 @@ On the lab copy with the headless client (`DaocCli`), logging LabChar in during 
 | Send | With a capture running: 0xD5 with no body, 0x4D with 19 bytes and 0xED with 4 bytes and `udp=true`. The capture held each marker line and then the packet, body as sent; 0xED went over TCP (the headless client has no UDP channel). The client logged `[D5] 3 bytes`, `[4D] 22 bytes` and `[ED] 7 bytes` (with the 2-byte size and the opcode) and stayed connected. One audit line per send |
 | Send refusals | No `name`; a player who isn't online; no `opcode`; `opcode=ZZ`; an odd number of digits; non-hex digits; `body=0012` (a number); 4097 bytes; an unknown capture id |
 
-Not tested: a real client (how it reacts to the opcodes above), a send over a real UDP channel, a
+## Tested: the notice, and capture in `AdminHost.cs` (2026-12-10)
+
+On the lab copy with the headless client.
+
+| Check | Result |
+|---|---|
+| Loaded | `AdminHost.cs` alone: `Script compilation: True`, capture ops present, no test-only warning. With `AdminHostPackets.cs`: the warning names only `packet.send` |
+| Capture by account, before login | `noticeSent: false`. At world entry the capture held the notice as S>C `Message` (0xAF) twice: middle of the screen (type 0xC8) and system window (0x12); one `packet.capture.notice` audit line, `start` |
+| Stop while in the world | An audit line for the `end` notice |
+| By online name | `noticeSent: true`; a 3 s capture wrote a `start` and an `end` notice line |
+| `notify=false` | No notice, no notice audit line |
+| `packet.send` with `capture=` | Marked the capture as before |
+
+Not tested: the notice on a retail client, a real client (how it reacts to the opcodes above), a send over a real UDP channel, a
 capture across a zone change, and a `logconfig.xml` reload during a capture.

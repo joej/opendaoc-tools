@@ -13,6 +13,10 @@
 // rams; never saved): docs/design/admin-host-spawns.md. Kick, mute, announcements and the appeal
 // queue: docs/design/admin-host-moderation.md. Privilege level: docs/design/admin-host-privilege.md.
 //
+// Packet capture (every packet one account sends and receives, for a set time; the player is told):
+// docs/design/admin-host-packets.md. It records chat too, so a shard that installs this file should say
+// in its terms of use that traffic may be logged for diagnostics.
+//
 // Test-only ops live in their own files (server-scripts/admin-host-test/), installed only on test
 // servers. Each is a part of this partial class and adds its ops through AddOps; without one, the
 // partial methods below compile to nothing.
@@ -123,6 +127,7 @@ namespace OpenDaocTools.Scripts
         {
             _stopping = true;
             try { StopExtras(); } catch { }
+            try { StopCaptures(); } catch { }
             try { GameEventMgr.RemoveHandler(GamePlayerEvent.GameEntered, _onGameEntered); } catch { }
             try { _listener?.Close(); } catch { }
             try { if (_socketPath != null && File.Exists(_socketPath)) File.Delete(_socketPath); } catch { }
@@ -368,6 +373,11 @@ namespace OpenDaocTools.Scripts
             ["spawn.unboard"] = new OpSpec { Run = SpawnUnboard },
             ["spawn.path"] = new OpSpec { Run = SpawnPath },
             ["spawn.stop"] = new OpSpec { Run = SpawnStop },
+            ["packet.capture.start"] = new OpSpec { Run = CaptureStart },
+            ["packet.capture.get"] = new OpSpec { Run = CaptureGet },
+            ["packet.capture.stop"] = new OpSpec { Run = CaptureStop },
+            ["packet.capture.list"] = new OpSpec { Run = CaptureList },
+            ["packet.capture.delete"] = new OpSpec { Run = CaptureDelete },
         };
 
         // Implemented by the test-only files, if installed.
@@ -980,7 +990,7 @@ namespace OpenDaocTools.Scripts
         private static void OnGameEntered(DOLEvent e, object sender, EventArgs args)
         {
             if (sender is GamePlayer p)
-                Enqueue(new Job(() => { ApplyPending(p); return null; }));
+                Enqueue(new Job(() => { CaptureNoticeOnEnter(p); ApplyPending(p); return null; }));
         }
 
         private static void ApplyPending(GamePlayer p)
@@ -2109,6 +2119,438 @@ namespace OpenDaocTools.Scripts
             {
                 log.Error("AdminHost could not write the audit log " + _auditPath, ex);
             }
+        }
+
+        // ---- packet capture ----------------------------------------------------------------------
+        // docs/design/admin-host-packets.md.
+
+        private const string TraceLogger = "DOL.GS.PacketTrace";
+        private const int MaxRunningCaptures = 4;
+        private const int MaxStoredCaptures = 8;
+        private static readonly TimeSpan CaptureKeep = TimeSpan.FromHours(1);
+        // Core's log lines can arrive a moment after the packet: the rule stays this long after the last capture ends.
+        private static readonly TimeSpan CaptureGrace = TimeSpan.FromSeconds(2);
+
+        // ---- capture state -------------------------------------------------------------------------------
+
+        private sealed class Capture
+        {
+            public string Id, Account, CreatedBy, StopReason;
+            public DateTime Started, Ends;
+            public DateTime? Stopped;
+            public int Max, Dropped;
+            public bool Notify;
+            public readonly List<string[]> Lines = new();
+            public Timer Timer;
+            public bool Running => Stopped == null;
+        }
+
+        private sealed class CaptureTarget : NLog.Targets.Target
+        {
+            protected override void Write(NLog.LogEventInfo e)
+            {
+                // logconfig.xml sets throwExceptions: never let anything out of here.
+                try { CaptureLine(e.FormattedMessage); } catch { }
+            }
+        }
+
+        // _capLock guards the captures and is the only lock taken on NLog's writing thread.
+        // _ruleLock guards the NLog rule; it is never held together with _capLock.
+        private static readonly object _capLock = new();
+        private static readonly object _ruleLock = new();
+        private static readonly Dictionary<string, Capture> _captures = new();
+        private static NLog.Config.LoggingConfiguration _ruleConfig;
+        private static NLog.Config.LoggingRule _rule;
+        private static CaptureTarget _target;
+        private static Timer _ruleTimer;
+
+        // ---- capture ops ----
+
+        private static object CaptureStart(Request req)
+        {
+            string name = OptStringArg(req, "name"), account = OptStringArg(req, "account");
+            if ((name == null) == (account == null))
+                throw new OpError("bad_request", "give args.name (an online player) or args.account (an account name)");
+            int seconds = RangeArg(req, "seconds", 60, 1, 900);
+            int max = RangeArg(req, "max", 5000, 1, 20000);
+            // notify=false is for headless test clients, with nobody to read the notice; the audit line shows it.
+            bool notify = BoolArg(req, "notify", true);
+
+            if (name != null)
+            {
+                GamePlayer p = OnlinePlayer(req);
+                account = p.Client?.Account?.Name ?? throw new OpError("failed", name + " has no account");
+            }
+            else
+            {
+                // Need not be logged in: a capture started first records the login itself.
+                DbAccount a = GameServer.Database.FindObjectByKey<DbAccount>(account)
+                    ?? throw new OpError("not_found", "no account " + account);
+                account = a.Name;
+            }
+
+            Capture c;
+            lock (_capLock)
+            {
+                PruneCaptures();
+                if (_captures.Values.Count(x => x.Running) >= MaxRunningCaptures)
+                    throw new OpError("busy", MaxRunningCaptures + " captures are already running");
+                if (_captures.Count >= MaxStoredCaptures)
+                {
+                    Capture oldest = _captures.Values.Where(x => !x.Running).OrderBy(x => x.Started).FirstOrDefault()
+                        ?? throw new OpError("busy", MaxStoredCaptures + " captures are stored and none has finished");
+                    _captures.Remove(oldest.Id);
+                }
+
+                DateTime now = DateTime.UtcNow;
+                c = new Capture
+                {
+                    Id = NewCaptureId(), Account = account, CreatedBy = req.Actor ?? "unknown",
+                    Started = now, Ends = now.AddSeconds(seconds), Max = max, Notify = notify,
+                };
+                _captures[c.Id] = c;
+            }
+
+            if (!AddRule())
+            {
+                lock (_capLock) _captures.Remove(c.Id);
+                throw new OpError("failed", "NLog didn't enable Trace on " + TraceLogger + "; nothing is captured");
+            }
+            Capture started = c;
+            c.Timer = new Timer(_ => FinishCapture(started, "time"), null, seconds * 1000, Timeout.Infinite);
+
+            // A player in the world is told now; one not yet in it, when they enter (OnGameEntered).
+            GamePlayer inWorld = notify ? InWorldByAccount(account) : null;
+            Dictionary<string, object> info;
+            lock (_capLock) info = CaptureInfo(c);
+            info["noticeSent"] = inWorld != null;
+            Audit(req, null, info, info);
+            if (inWorld != null) CaptureNotice(c, inWorld, true);
+            return info;
+        }
+
+        // Lines from `from` (0-based), at most `limit`; optional filters `dir` (C>S, S>C, EVT) and `opcode` (hex).
+        private static object CaptureGet(Request req)
+        {
+            Capture c = CaptureById(req);
+            int from = RangeArg(req, "from", 0, 0, int.MaxValue);
+            int limit = RangeArg(req, "limit", 500, 1, 5000);
+            string dir = OptStringArg(req, "dir");
+            if (dir != null && dir != "C>S" && dir != "S>C" && dir != "EVT")
+                throw new OpError("invalid", "args.dir must be C>S, S>C or EVT");
+            string opcode = OpcodeArg(req)?.ToString("X2", CultureInfo.InvariantCulture);
+
+            var lines = new List<object>();
+            int next;
+            Dictionary<string, object> info;
+            lock (_capLock)
+            {
+                int i = from;
+                for (; i < c.Lines.Count && lines.Count < limit; i++)
+                {
+                    string[] l = c.Lines[i];
+                    if (dir != null && l[3] != dir) continue;
+                    if (opcode != null && l[5] != opcode) continue;
+                    lines.Add(LineInfo(i, l));
+                }
+                next = i;
+                info = CaptureInfo(c);
+            }
+            info["from"] = from;
+            info["next"] = next;
+            info["returned"] = lines.Count;
+
+            // Who read whose packets, not what they said.
+            Audit(req, null, null, new Dictionary<string, object> { ["id"] = c.Id, ["account"] = c.Account, ["returned"] = lines.Count });
+            info["packets"] = lines;
+            return info;
+        }
+
+        private static object CaptureStop(Request req)
+        {
+            Capture c = CaptureById(req);
+            bool changed = FinishCapture(c, "stopped by " + (req.Actor ?? "unknown"));
+            Dictionary<string, object> info;
+            lock (_capLock) info = CaptureInfo(c);
+            info["changed"] = changed;
+            Audit(req, null, null, info);
+            return info;
+        }
+
+        private static object CaptureList(Request req)
+        {
+            lock (_capLock)
+            {
+                PruneCaptures();
+                return new Dictionary<string, object>
+                {
+                    ["traceOn"] = TraceOn(),
+                    ["captures"] = _captures.Values.OrderBy(c => c.Started).Select(CaptureInfo).ToList(),
+                };
+            }
+        }
+
+        private static object CaptureDelete(Request req)
+        {
+            List<Capture> gone;
+            lock (_capLock)
+            {
+                if (BoolArg(req, "all", false))
+                    gone = _captures.Values.ToList();
+                else
+                    gone = new List<Capture> { CaptureById(req) };
+            }
+            foreach (Capture c in gone) FinishCapture(c, "deleted");
+            var deleted = new List<object>();
+            lock (_capLock)
+                foreach (Capture c in gone)
+                {
+                    _captures.Remove(c.Id);
+                    deleted.Add(CaptureInfo(c));
+                }
+            var result = new Dictionary<string, object> { ["deleted"] = deleted };
+            Audit(req, null, null, result);
+            return result;
+        }
+
+        // Hex. A number is read as its digits (adminctl.py sends opcode=12 as 12, meaning 0x12).
+        private static byte? OpcodeArg(Request req)
+        {
+            string text = Get(req.Args, "opcode") switch
+            {
+                null => null,
+                double d when d >= 0 && d == Math.Floor(d) => ((long) d).ToString(CultureInfo.InvariantCulture),
+                string s => s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s.Substring(2) : s,
+                _ => "?",
+            };
+            if (text == null) return null;
+            if (!byte.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte code))
+                throw new OpError("invalid", "args.opcode must be a hex byte, such as A1");
+            return code;
+        }
+
+        // ---- capturing ---------------------------------------------------------------------------
+
+        // One PacketTrace line: time, connection, account, direction, transport, opcode, length, body.
+        private const string CaptureStartNotice = "Your connection is being logged by staff for diagnostics.";
+        private const string CaptureEndNotice = "Diagnostic logging of your connection has ended.";
+
+        // In the middle of the screen and in the system window; every notice is audited.
+        private static void CaptureNotice(Capture c, GamePlayer p, bool start)
+        {
+            string text = start ? CaptureStartNotice : CaptureEndNotice;
+            p.Out.SendMessage(text, eChatType.CT_ScreenCenter, eChatLoc.CL_SystemWindow);
+            p.Out.SendMessage(text, eChatType.CT_System, eChatLoc.CL_SystemWindow);
+            var note = new Dictionary<string, object>
+            {
+                ["id"] = c.Id, ["account"] = c.Account, ["name"] = p.Name, ["notice"] = start ? "start" : "end",
+            };
+            Audit(new Request { Actor = c.CreatedBy, Op = "packet.capture.notice", Args = new Dictionary<string, object>() },
+                null, null, note);
+        }
+
+        // A player entering the world while a capture of their account runs is told again.
+        private static void CaptureNoticeOnEnter(GamePlayer p)
+        {
+            string account = p.Client?.Account?.Name;
+            if (account == null) return;
+            List<Capture> mine;
+            lock (_capLock)
+                mine = _captures.Values.Where(c => c.Running && c.Notify &&
+                    string.Equals(c.Account, account, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (mine.Count > 0) CaptureNotice(mine[0], p, true); // one line, however many captures
+        }
+
+        private static GamePlayer InWorldByAccount(string account)
+        {
+            GameClient c = null;
+            try { c = ClientService.Instance.GetClientFromAccountName(account); }
+            catch (NullReferenceException) { } // a connection that hasn't logged in has no account yet
+            GamePlayer p = c?.Player;
+            return p != null && p.EnteredGame && p.ObjectState == GameObject.eObjectState.Active ? p : null;
+        }
+
+        private static void StopCaptures()
+        {
+            List<Capture> running;
+            lock (_capLock) running = _captures.Values.Where(c => c.Running).ToList();
+            foreach (Capture c in running) FinishCapture(c, "server stopping");
+            RemoveRule();
+        }
+
+        private static void CaptureLine(string message)
+        {
+            if (string.IsNullOrEmpty(message)) return;
+            string[] cols = message.Split('\t', 8);
+            if (cols.Length < 8) return;
+
+            lock (_capLock)
+            {
+                DateTime? time = null;
+                foreach (Capture c in _captures.Values)
+                {
+                    if (!string.Equals(cols[2], c.Account, StringComparison.OrdinalIgnoreCase)) continue;
+                    time ??= DateTime.TryParseExact(cols[0], "yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTime t) ? t : DateTime.UtcNow;
+                    // Keep what happened inside the window, even if the line arrives a moment later.
+                    if (time < c.Started || time > (c.Stopped ?? c.Ends)) continue;
+                    if (c.Lines.Count < c.Max) c.Lines.Add(cols);
+                    else c.Dropped++;
+                }
+            }
+        }
+
+        private static bool FinishCapture(Capture c, string reason)
+        {
+            bool changed;
+            lock (_capLock)
+            {
+                changed = c.Running;
+                if (changed)
+                {
+                    DateTime now = DateTime.UtcNow;
+                    c.Stopped = now < c.Ends ? now : c.Ends;
+                    c.StopReason = reason;
+                }
+                c.Timer?.Dispose();
+                c.Timer = null;
+                // Timers and NLog call this off the game loop: the end notice goes out on it.
+                if (changed && c.Notify && !_stopping)
+                    Enqueue(new Job(() =>
+                    {
+                        GamePlayer p = InWorldByAccount(c.Account);
+                        if (p != null) CaptureNotice(c, p, false);
+                        return null;
+                    }));
+                if (_captures.Values.Any(x => x.Running)) return changed;
+            }
+            // None runs: drop the rule once late lines have arrived (unless a new capture starts first).
+            lock (_ruleLock)
+            {
+                _ruleTimer?.Dispose();
+                _ruleTimer = new Timer(_ =>
+                {
+                    bool any;
+                    lock (_capLock) any = _captures.Values.Any(x => x.Running);
+                    if (!any) RemoveRule();
+                }, null, (int) CaptureGrace.TotalMilliseconds, Timeout.Infinite);
+            }
+            return changed;
+        }
+
+        private static bool AddRule()
+        {
+            lock (_ruleLock)
+            {
+                _ruleTimer?.Dispose();
+                _ruleTimer = null;
+                NLog.Config.LoggingConfiguration config = NLog.LogManager.Configuration;
+                if (config == null) return false;
+                // A reloaded logconfig.xml drops our rule: add it again to the configuration in use.
+                if (_rule == null || !ReferenceEquals(config, _ruleConfig) || !config.LoggingRules.Contains(_rule))
+                {
+                    _target ??= new CaptureTarget { Name = "admin-host-capture" };
+                    _rule = new NLog.Config.LoggingRule(TraceLogger, NLog.LogLevel.Trace, NLog.LogLevel.Trace, _target);
+                    config.LoggingRules.Insert(0, _rule);
+                    _ruleConfig = config;
+                    NLog.LogManager.ReconfigExistingLoggers();
+                }
+                return TraceOn();
+            }
+        }
+
+        private static void RemoveRule()
+        {
+            lock (_ruleLock)
+            {
+                if (_rule == null) return;
+                try
+                {
+                    _ruleConfig?.LoggingRules.Remove(_rule);
+                    NLog.LogManager.ReconfigExistingLoggers();
+                }
+                catch (Exception ex) { log.Error("AdminHost could not remove the packet capture rule", ex); }
+                _rule = null;
+                _ruleConfig = null;
+            }
+        }
+
+        private static bool TraceOn() => NLog.LogManager.GetLogger(TraceLogger).IsTraceEnabled;
+
+        // ---- helpers -----------------------------------------------------------------------------
+
+        private static void PruneCaptures()
+        {
+            DateTime cutoff = DateTime.UtcNow - CaptureKeep;
+            foreach (Capture c in _captures.Values.Where(x => !x.Running && x.Stopped < cutoff).ToList())
+                _captures.Remove(c.Id);
+        }
+
+        private static Capture CaptureById(Request req, string key = "id")
+        {
+            string id = StringArg(req, key);
+            lock (_capLock)
+                return _captures.TryGetValue(id, out Capture c) ? c : throw new OpError("not_found", "no capture " + id);
+        }
+
+        private static string NewCaptureId()
+        {
+            string id;
+            do id = "c-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            while (_captures.ContainsKey(id));
+            return id;
+        }
+
+        private static Dictionary<string, object> CaptureInfo(Capture c) => new()
+        {
+            ["id"] = c.Id,
+            ["account"] = c.Account,
+            ["createdBy"] = c.CreatedBy,
+            ["started"] = c.Started.ToString("o"),
+            ["ends"] = c.Ends.ToString("o"),
+            ["running"] = c.Running,
+            ["stopped"] = c.Stopped?.ToString("o"),
+            ["stopReason"] = c.StopReason,
+            ["lines"] = c.Lines.Count,
+            ["max"] = c.Max,
+            ["dropped"] = c.Dropped,
+            ["notify"] = c.Notify,
+        };
+
+        private static Dictionary<string, object> LineInfo(int n, string[] l) => new()
+        {
+            ["n"] = n,
+            ["time"] = l[0],
+            ["connection"] = l[1],
+            ["dir"] = l[3],
+            ["transport"] = l[4],
+            ["opcode"] = l[5],
+            ["name"] = OpcodeName(l[3], l[5]),
+            ["length"] = int.TryParse(l[6], NumberStyles.Integer, CultureInfo.InvariantCulture, out int len) ? len : -1,
+            ["body"] = l[7],
+        };
+
+        private static Dictionary<byte, string> _serverNames, _clientNames;
+
+        // Core's own names (eServerPackets, eClientPackets); the first name wins where an opcode has two.
+        private static string OpcodeName(string dir, string opcode)
+        {
+            if (!byte.TryParse(opcode, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte code)) return null;
+            Dictionary<byte, string> names = dir switch
+            {
+                "S>C" => _serverNames ??= Names<eServerPackets>(),
+                "C>S" => _clientNames ??= Names<eClientPackets>(),
+                _ => null,
+            };
+            return names != null && names.TryGetValue(code, out string name) ? name : null;
+        }
+
+        private static Dictionary<byte, string> Names<T>() where T : struct, Enum
+        {
+            var d = new Dictionary<byte, string>();
+            foreach (string n in Enum.GetNames(typeof(T)))
+                d.TryAdd(Convert.ToByte(Enum.Parse(typeof(T), n), CultureInfo.InvariantCulture), n);
+            return d;
         }
 
         // ---- minimal JSON ------------------------------------------------------------------------

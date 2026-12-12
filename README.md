@@ -31,19 +31,20 @@ serve rather than here.
   status, online players and their state (position, health, money, inventory, effects), setting a
   spec, level, money, backpack items and position, live or queued until an offline character's next
   login; reviving and healing; spawning NPCs, boats and siege rams for client tests (boarding,
-  sailing a path; never saved); kicking, muting, server announcements and the appeal queue; and cache
-  reloads. Design and test results:
+  sailing a path; never saved); kicking, muting, server announcements and the appeal queue; setting
+  an account's privilege level; packet capture (every packet one account sends and receives, chat
+  included, for a set time; the player is told); and cache reloads. Design and test results:
   [docs/design/admin-host.md](docs/design/admin-host.md),
   [docs/design/admin-host-queued-edits.md](docs/design/admin-host-queued-edits.md),
   [docs/design/admin-host-move-money.md](docs/design/admin-host-move-money.md),
   [docs/design/admin-host-revive-items-level.md](docs/design/admin-host-revive-items-level.md),
   [docs/design/admin-host-spawns.md](docs/design/admin-host-spawns.md),
-  [docs/design/admin-host-moderation.md](docs/design/admin-host-moderation.md) and
-  [docs/design/admin-host-privilege.md](docs/design/admin-host-privilege.md).
-- [`server-scripts/admin-host-test/`](server-scripts/admin-host-test/) — `AdminHostPackets.cs`, for
-  test servers only: adds packet capture to the admin host (every packet one account sends and
-  receives, chat included, for a set time) and sends a crafted server packet to an online player. Design and test results:
+  [docs/design/admin-host-moderation.md](docs/design/admin-host-moderation.md),
+  [docs/design/admin-host-privilege.md](docs/design/admin-host-privilege.md) and
   [docs/design/admin-host-packets.md](docs/design/admin-host-packets.md).
+- [`server-scripts/admin-host-test/`](server-scripts/admin-host-test/) — `AdminHostPackets.cs`, for
+  test servers only: sends a crafted server packet to an online player, which can crash its client.
+  Design and test results: [docs/design/admin-host-packets.md](docs/design/admin-host-packets.md).
 - [`server-scripts/ScriptCheck.csproj`](server-scripts/ScriptCheck.csproj) — compile check for the
   drop-in scripts against an OpenDAoC-Core build.
 - [`navmesh/`](navmesh/) — building OpenDAoC navmeshes on Linux and macOS without BuildNav's
