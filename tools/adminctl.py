@@ -23,6 +23,7 @@ Run it as the server's user, on the server's machine; the socket is mode 0600.
     adminctl.py player.kick name=LabChar mark=true                                         # others see a ghost for the 60 s link death
     adminctl.py player.mute name=LabChar muted=true                                        # accountWide=true, or account=...
     adminctl.py player.priv.set name=LabChar level=2 reason="event GM"                     # 1 player, 2 GM, 3 admin (needs confirm=true)
+    adminctl.py player.stealth.set name=LabChar on=false                                   # as /gmstealth off; online only
     adminctl.py server.announce message="Restart at 20:00" style=center                   # log, send, center, window, confirm
     adminctl.py appeal.list
     adminctl.py appeal.close account=labprobe

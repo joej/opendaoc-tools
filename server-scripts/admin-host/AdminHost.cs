@@ -361,6 +361,7 @@ namespace OpenDaocTools.Scripts
             ["player.kick"] = new OpSpec { Run = PlayerKick },
             ["player.mute"] = new OpSpec { Run = PlayerMute },
             ["player.priv.set"] = new OpSpec { Run = PlayerPrivSet },
+            ["player.stealth.set"] = new OpSpec { Run = PlayerStealthSet },
             ["server.announce"] = new OpSpec { Run = ServerAnnounce },
             ["appeal.list"] = new OpSpec { Run = AppealList },
             ["appeal.close"] = new OpSpec { Run = AppealClose },
@@ -449,6 +450,7 @@ namespace OpenDaocTools.Scripts
                 ["account"] = p.Client?.Account?.Name,
                 ["privLevel"] = (int?) p.Client?.Account?.PrivLevel,
                 ["stealthed"] = p.IsStealthed,
+                ["hiding"] = Hiding(p),
                 ["level"] = (int) p.Level,
                 ["class"] = p.CharacterClass?.Name,
                 ["realm"] = RealmName(p.Realm),
@@ -1498,6 +1500,42 @@ namespace OpenDaocTools.Scripts
             Audit(req, beforeInfo, after, after);
             return after;
         }
+
+        // Stealth on or off for a character in the world: the same Stealth call as /gmstealth. Core stealths
+        // staff accounts as they enter the world, so there is nothing to queue for an offline character.
+        private static object PlayerStealthSet(Request req)
+        {
+            GamePlayer p = OnlinePlayer(req);
+            if (!req.Args.ContainsKey("on"))
+                throw new OpError("bad_request", "args.on (true or false) is required");
+            bool on = BoolArg(req, "on", false);
+
+            var before = new Dictionary<string, object> { ["name"] = p.Name, ["hiding"] = Hiding(p) };
+            bool was = p.IsStealthed;
+            if (was != on)
+                p.Stealth(on);
+            bool now = p.IsStealthed;
+            var after = new Dictionary<string, object>
+            {
+                ["name"] = p.Name, ["account"] = p.Client?.Account?.Name,
+                ["on"] = on, ["changed"] = was != now, ["stealthed"] = now, ["hiding"] = Hiding(p),
+            };
+            // Core refuses stealth while crafting or with a pulsing spell, and says why in the player's log.
+            if (now != on)
+                after["refused"] = true;
+            Audit(req, before, after, after);
+            return after;
+        }
+
+        // What hides a character, or changes how others see it. Vanish and camouflage work with stealth;
+        // wireframe changes how the character is drawn and hides nothing.
+        private static Dictionary<string, object> Hiding(GamePlayer p) => new()
+        {
+            ["stealth"] = p.IsStealthed,
+            ["vanish"] = p.effectListComponent.ContainsEffectForEffectType(eEffect.Vanish),
+            ["camouflage"] = p.effectListComponent.ContainsEffectForEffectType(eEffect.Camouflage),
+            ["wireframe"] = p.IsWireframe,
+        };
 
         // style: log (system window, the default), send (chat window), center (middle of the screen),
         // window (a text window) or confirm (a dialog box). Optional realm (1 to 3) and region filters.

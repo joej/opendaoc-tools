@@ -32,7 +32,7 @@ serve rather than here.
   spec, level, money, backpack items and position, live or queued until an offline character's next
   login; reviving and healing; spawning NPCs, boats and siege rams for client tests (boarding,
   sailing a path; never saved); kicking, muting, server announcements and the appeal queue; setting
-  an account's privilege level; packet capture (every packet one account sends and receives, chat
+  an account's privilege level; stealth on or off; packet capture (every packet one account sends and receives, chat
   included, for a set time; the player is told); and cache reloads. Design and test results:
   [docs/design/admin-host.md](docs/design/admin-host.md),
   [docs/design/admin-host-queued-edits.md](docs/design/admin-host-queued-edits.md),

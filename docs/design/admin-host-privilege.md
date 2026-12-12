@@ -50,3 +50,32 @@ stealth too: the op can't tell the two apart.
 | Set back to 2 | The staff line arrived; the character stayed visible until the next login |
 
 Not tested: what other players see when the level changes.
+
+## Stealth on and off (2026-12-11)
+
+Core hides every character of a GM or admin account as it enters the world
+(`WorldInitRequestHandler`, `player.Stealth(PrivLevel >= GM)`). In game, `/gmstealth off` undoes it;
+`player.stealth.set` does the same from the operator's tools, audited.
+
+| Op | Args | What it does |
+|---|---|---|
+| `player.stealth.set` | `name` (a character in the world), `on` (true or false) | Calls Core's `Stealth(on)`, as `/gmstealth` does |
+
+- Online only: there is nothing to queue, as Core stealths a staff account again at every world entry.
+  Turning that off would be a change to Core, not an admin host op.
+- Core refuses stealth while crafting or with a pulsing spell, and tells the player why. The result
+  then has `refused: true`, with the real state in `stealthed`.
+- `player.get` and the result both return `hiding`: `stealth`, `vanish`, `camouflage` and
+  `wireframe`. Vanish and camouflage work together with stealth, so stealth off ends the hiding.
+  Wireframe only changes how the character is drawn. Core has no other invisibility effect.
+
+| Test (lab server, 2026-12-11) | Result |
+|---|---|
+| Admin character after entering the world, `on=false` | `changed: true`, `stealthed: false` |
+| The same again | `changed: false` |
+| `on=true` | `changed: true`, `stealthed: true`, `hiding.stealth` true |
+| No `on` | `bad_request` |
+| Character not in the world | `not_online` |
+| Audit | One line per call, with `before` and `after` `hiding` |
+
+Not tested: on a retail client (does the character show at once to others and to itself).
