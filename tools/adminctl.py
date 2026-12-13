@@ -33,8 +33,12 @@ Run it as the server's user, on the server's machine; the socket is mode 0600.
     adminctl.py packet.capture.get id=c-1a2b3c4d 'dir=S>C' opcode=12
     adminctl.py packet.send name=LabChar opcode=D5 body=0x capture=c-1a2b3c4d                # test servers only
     adminctl.py cache.reload what=item id=0_Demon_Bound_Bracelet
+    adminctl.py server.property.get category=registry                                       # or key=..., match=...; none: categories
+    adminctl.py server.property.set key=xp_rate value=2 reason="double XP weekend"
+    adminctl.py --arg-file value=~/new_token server.property.set key=registry_token reason="new token"  # secrets: from a file
 
-Arguments are key=value; a whole number is sent as a number, true and false as booleans. Socket: --socket, else
+Arguments are key=value; a whole number is sent as a number, true and false as booleans. --arg-file key=PATH
+sends the file's text (trimmed) as a string, so a secret never appears on the command line. Socket: --socket, else
 $OPENDAOC_ADMIN_SOCKET, else ./admin.sock. Actor (who is acting, for the audit log): --actor, else $USER.
 Exit code 0 when the answer is ok, 1 when it is an error, 2 for usage or connection problems.
 """
@@ -53,6 +57,8 @@ def main() -> int:
     ap.add_argument("--socket", default=os.environ.get("OPENDAOC_ADMIN_SOCKET", "admin.sock"))
     ap.add_argument("--actor", default=os.environ.get("USER", "unknown"))
     ap.add_argument("--timeout", type=float, default=10.0)
+    ap.add_argument("--arg-file", action="append", default=[], metavar="key=PATH",
+                    help="send the text of PATH (trimmed) as the string argument key")
     a = ap.parse_args()
 
     args = {}
@@ -67,6 +73,18 @@ def main() -> int:
             args[key] = value == "true"
         else:
             args[key] = value
+
+    for kv in a.arg_file:
+        key, sep, path = kv.partition("=")
+        if not sep or not key or not path:
+            print(f"bad --arg-file {kv!r}: expected key=PATH", file=sys.stderr)
+            return 2
+        try:
+            with open(os.path.expanduser(path), encoding="utf-8") as f:
+                args[key] = f.read().strip()
+        except OSError as e:
+            print(f"can't read {path}: {e.strerror}", file=sys.stderr)
+            return 2
 
     request = {"id": "1", "actor": a.actor, "op": a.op, "args": args}
     try:

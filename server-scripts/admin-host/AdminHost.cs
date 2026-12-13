@@ -42,6 +42,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -358,6 +359,8 @@ namespace OpenDaocTools.Scripts
             ["player.pending"] = new OpSpec { Run = PlayerPending },
             ["player.pending.cancel"] = new OpSpec { Run = PlayerPendingCancel },
             ["cache.reload"] = new OpSpec { Run = CacheReload },
+            ["server.property.get"] = new OpSpec { Run = ServerPropertyGet },
+            ["server.property.set"] = new OpSpec { Run = ServerPropertySet },
             ["player.kick"] = new OpSpec { Run = PlayerKick },
             ["player.mute"] = new OpSpec { Run = PlayerMute },
             ["player.priv.set"] = new OpSpec { Run = PlayerPrivSet },
@@ -1174,6 +1177,141 @@ namespace OpenDaocTools.Scripts
                 ["name"] = p.Name, ["spec"] = spec.KeyName, ["before"] = before, ["after"] = spec.Level,
                 ["changed"] = changed, ["specPoints"] = p.SkillSpecialtyPoints, ["saved"] = saved,
             };
+
+        // ---- server properties ---------------------------------------------------------------------
+
+        /// <summary>Text properties whose values are never returned or audited, only whether they are set.</summary>
+        private static readonly System.Text.RegularExpressions.Regex SecretKey =
+            new("token|password|passwd|secret|api_?key|webhook", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        /// <summary>Values Core or a script reads only at startup: a change is saved but applies at restart.</summary>
+        private static readonly Dictionary<string, string> RestartNotes = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ["registry_token"] = "the registry heartbeat reads its token at start; version 0.8.0 and later also " +
+                                 "re-read it after the registry rejects the old one, within 10 minutes",
+        };
+
+        /// <summary>
+        /// One server property: what it is (from its <c>[ServerProperty]</c> attribute), its live value and its
+        /// saved value. A secret's values are replaced by "set (n characters)" or "not set".
+        /// </summary>
+        private static Dictionary<string, object> PropertyInfo(ServerPropertyAttribute att, FieldInfo field, DbServerProperty row)
+        {
+            bool secret = IsSecret(att);
+            string live = PropertyText(field.GetValue(null));
+            var d = new Dictionary<string, object>
+            {
+                ["key"] = att.Key,
+                ["category"] = att.Category,
+                ["description"] = att.Description,
+                ["type"] = att.DefaultValue.GetType().Name,
+                ["default"] = secret ? Masked(PropertyText(att.DefaultValue)) : PropertyText(att.DefaultValue),
+                ["value"] = secret ? Masked(live) : live,
+                ["readOnly"] = field.IsInitOnly,
+            };
+            // The saved row differs from the live value until a refresh or restart (or if it doesn't convert).
+            if (row.IsPersisted && row.Value != live)
+                d["savedValue"] = secret ? Masked(row.Value) : row.Value;
+            if (secret)
+                d["secret"] = true;
+            if (RestartNotes.TryGetValue(att.Key, out string note))
+                d["note"] = note;
+            return d;
+        }
+
+        private static bool IsSecret(ServerPropertyAttribute att) => att.DefaultValue is string && SecretKey.IsMatch(att.Key);
+
+        private static string Masked(string v) => string.IsNullOrEmpty(v) ? "not set" : "set (" + v.Length + " characters)";
+
+        /// <summary>A value as Core writes it to the database: invariant culture, bools as True/False.</summary>
+        private static string PropertyText(object v) => v switch
+        {
+            null => "",
+            double d => d.ToString(CultureInfo.InvariantCulture),
+            float f => f.ToString(CultureInfo.InvariantCulture),
+            _ => Convert.ToString(v, CultureInfo.InvariantCulture),
+        };
+
+        /// <summary>
+        /// Read server properties. One of: <c>key</c> (exact), <c>category</c>, or <c>match</c> (text in the key
+        /// or description). With none, the categories and how many properties each has.
+        /// </summary>
+        private static object ServerPropertyGet(Request req)
+        {
+            string key = OptStringArg(req, "key"), category = OptStringArg(req, "category"), match = OptStringArg(req, "match");
+            var all = Properties.AllDomainProperties;
+
+            if (key != null)
+            {
+                if (!all.TryGetValue(key, out var p))
+                    p = all.Values.FirstOrDefault(t => t.Item1.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new OpError("not_found", "no server property '" + key + "'");
+                return PropertyInfo(p.Item1, p.Item2, p.Item3);
+            }
+            if (category == null && match == null)
+                return all.Values.GroupBy(t => t.Item1.Category).OrderBy(g => g.Key)
+                    .Select(g => (object) new Dictionary<string, object> { ["category"] = g.Key, ["count"] = g.Count() })
+                    .ToList();
+
+            return all.Values
+                .Where(t => category == null || t.Item1.Category.Equals(category, StringComparison.OrdinalIgnoreCase))
+                .Where(t => match == null || t.Item1.Key.Contains(match, StringComparison.OrdinalIgnoreCase)
+                                          || (t.Item1.Description ?? "").Contains(match, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(t => t.Item1.Key)
+                .Select(t => (object) PropertyInfo(t.Item1, t.Item2, t.Item3))
+                .ToList();
+        }
+
+        /// <summary>
+        /// Set one server property: <c>key</c>, <c>value</c> (converted to the property's type, as Core does at
+        /// load), <c>reason</c>. Saves the database row, then reloads every property as
+        /// <c>/serverproperties refresh</c> does, so the value is live at once for code that reads it each time.
+        /// </summary>
+        private static object ServerPropertySet(Request req)
+        {
+            string key = StringArg(req, "key");
+            if (!req.Args.TryGetValue("value", out object raw) || raw == null || raw is Dictionary<string, object> || raw is List<object>)
+                throw new OpError("bad_request", "args.value is required (text, a number, or true/false)");
+            string value = raw is bool b ? (b ? "True" : "False") : Convert.ToString(raw, CultureInfo.InvariantCulture);
+            string reason = StringArg(req, "reason").Trim();
+            if (reason.Length == 0)
+                throw new OpError("bad_request", "args.reason is empty");
+
+            var all = Properties.AllDomainProperties;
+            var p = all.Values.FirstOrDefault(t => t.Item1.Key.Equals(key, StringComparison.OrdinalIgnoreCase))
+                    ?? throw new OpError("not_found", "no server property '" + key + "'");
+            (ServerPropertyAttribute att, FieldInfo field, DbServerProperty row) = p;
+            if (field.IsInitOnly)
+                throw new OpError("read_only", key + " is read-only: Core never changes it after startup");
+
+            Type type = att.DefaultValue.GetType();
+            try
+            {
+                Convert.ChangeType(value, type, CultureInfo.GetCultureInfo("en-US").NumberFormat);
+            }
+            catch (Exception e) when (e is FormatException or InvalidCastException or OverflowException)
+            {
+                throw new OpError("invalid", key + " is a " + type.Name + "; '" + (IsSecret(att) ? "(secret)" : value) +
+                                             "' doesn't convert to one");
+            }
+
+            var before = PropertyInfo(att, field, row);
+            bool changed = row.Value != value;
+            row.Value = value;
+            if (row.IsPersisted)
+                GameServer.Database.SaveObject(row);
+            else
+                GameServer.Database.AddObject(row);
+            Properties.Refresh();
+
+            var after = PropertyInfo(att, field, row);
+            after["changed"] = changed;
+            after["reason"] = reason;
+            if (IsSecret(att))
+                req.Args["value"] = Masked(value); // the audit line records the request's args: never a secret
+            Audit(req, before, after, after);
+            return after;
+        }
 
         private static object CacheReload(Request req)
         {

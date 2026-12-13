@@ -108,6 +108,7 @@ fields copy their property when their class loads, so `Properties.Refresh()` nev
   Other siege weapons, a casting mob and pets: still to do. Packet capture, with a notice to the player:
   since 2026-12-10 ([packets](admin-host-packets.md)). Sending a crafted packet: a separate test-only
   script, same doc.
+- Reading and changing server properties since 2026-12-13 ([properties](admin-host-properties.md)).
 - The HTTP front for web tools, and any non-loopback access.
 - Staging-diff apply (gap 3).
 
