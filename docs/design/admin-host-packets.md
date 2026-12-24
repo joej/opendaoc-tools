@@ -100,7 +100,11 @@ packets themselves.
 
 ## Where the packets come from
 
-Core `0ac41d443` has `PacketTrace` (`GameServer/packets/Server/PacketTrace.cs`). It logs one
+Capture needs `PacketTrace` (`GameServer/packets/Server/PacketTrace.cs`), which is not in upstream
+OpenDAoC-Core. It lives in our fork, on its own branch `pr/packet-trace`, and is merged into our
+fork's `fork/main`. On a Core without it, `packet.capture.start` succeeds but nothing is captured,
+because nothing writes to the logger. A script can't take its place: the server's outgoing packets
+pass through methods that aren't virtual, so no script can get at them. `PacketTrace` logs one
 tab-separated line per packet, at Trace level, to the NLog logger `DOL.GS.PacketTrace`. The line holds
 the time, connection, account, direction, transport, opcode, length and body hex. `logconfig.xml` has
 a disabled rule for it.
