@@ -2314,8 +2314,14 @@ namespace OpenDaocTools.Scripts
             public string Id, Account, CreatedBy, StopReason;
             public DateTime Started, Ends;
             public DateTime? Stopped;
-            public int Max, Dropped;
+            public int Max, Dropped, SkippedTotal;
             public bool Notify;
+            /// <summary>Kept opcodes as "dir:XX" keys; null keeps every opcode.</summary>
+            public HashSet<string> Include;
+            /// <summary>Opcodes not stored, as "dir:XX" keys; null skips none.</summary>
+            public HashSet<string> Exclude;
+            /// <summary>Lines the filter left out, per "dir:XX" key; they don't count toward <see cref="Max"/>.</summary>
+            public readonly Dictionary<string, int> Skipped = new();
             public readonly List<string[]> Lines = new();
             public Timer Timer;
             public bool Running => Stopped == null;
@@ -2351,6 +2357,7 @@ namespace OpenDaocTools.Scripts
             int max = RangeArg(req, "max", 5000, 1, 20000);
             // notify=false is for headless test clients, with nobody to read the notice; the audit line shows it.
             bool notify = BoolArg(req, "notify", true);
+            HashSet<string> include = OpcodeListArg(req, "include"), exclude = OpcodeListArg(req, "exclude");
 
             if (name != null)
             {
@@ -2383,6 +2390,7 @@ namespace OpenDaocTools.Scripts
                 {
                     Id = NewCaptureId(), Account = account, CreatedBy = req.Actor ?? "unknown",
                     Started = now, Ends = now.AddSeconds(seconds), Max = max, Notify = notify,
+                    Include = include, Exclude = exclude,
                 };
                 _captures[c.Id] = c;
             }
@@ -2405,7 +2413,11 @@ namespace OpenDaocTools.Scripts
             return info;
         }
 
-        // Lines from `from` (0-based), at most `limit`; optional filters `dir` (C>S, S>C, EVT) and `opcode` (hex).
+        /// <summary>
+        /// Lines from <c>from</c> (0-based), at most <c>limit</c>. Optional filters: <c>dir</c> (C&gt;S, S&gt;C, EVT),
+        /// <c>opcode</c> (one hex opcode), and <c>include</c> / <c>exclude</c> (opcode lists, as for
+        /// <see cref="CaptureStart"/>). Connection events (EVT) pass <c>include</c> and <c>exclude</c>.
+        /// </summary>
         private static object CaptureGet(Request req)
         {
             Capture c = CaptureById(req);
@@ -2415,6 +2427,7 @@ namespace OpenDaocTools.Scripts
             if (dir != null && dir != "C>S" && dir != "S>C" && dir != "EVT")
                 throw new OpError("invalid", "args.dir must be C>S, S>C or EVT");
             string opcode = OpcodeArg(req)?.ToString("X2", CultureInfo.InvariantCulture);
+            HashSet<string> include = OpcodeListArg(req, "include"), exclude = OpcodeListArg(req, "exclude");
 
             var lines = new List<object>();
             int next;
@@ -2427,6 +2440,7 @@ namespace OpenDaocTools.Scripts
                     string[] l = c.Lines[i];
                     if (dir != null && l[3] != dir) continue;
                     if (opcode != null && l[5] != opcode) continue;
+                    if (!Kept(include, exclude, l[3], l[5])) continue;
                     lines.Add(LineInfo(i, l));
                 }
                 next = i;
@@ -2492,17 +2506,77 @@ namespace OpenDaocTools.Scripts
         // Hex. A number is read as its digits (adminctl.py sends opcode=12 as 12, meaning 0x12).
         private static byte? OpcodeArg(Request req)
         {
-            string text = Get(req.Args, "opcode") switch
+            object v = Get(req.Args, "opcode");
+            if (v == null) return null;
+            return HexByte(v) ?? throw new OpError("invalid", "args.opcode must be a hex byte, such as A1");
+        }
+
+        /// <summary>
+        /// Reads one hex opcode: a string such as <c>A1</c> or <c>0xA1</c>, or a whole number read as its digits
+        /// (adminctl.py sends <c>12</c> as a number, meaning 0x12). Null when it isn't one.
+        /// </summary>
+        private static byte? HexByte(object v)
+        {
+            string text = v switch
             {
-                null => null,
                 double d when d >= 0 && d == Math.Floor(d) => ((long) d).ToString(CultureInfo.InvariantCulture),
-                string s => s.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s.Substring(2) : s,
-                _ => "?",
+                long n when n >= 0 => n.ToString(CultureInfo.InvariantCulture),
+                int n when n >= 0 => n.ToString(CultureInfo.InvariantCulture),
+                string s => s.Trim().StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? s.Trim().Substring(2) : s.Trim(),
+                _ => null,
             };
-            if (text == null) return null;
-            if (!byte.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte code))
-                throw new OpError("invalid", "args.opcode must be a hex byte, such as A1");
-            return code;
+            return text != null && byte.TryParse(text, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out byte code)
+                ? code : null;
+        }
+
+        /// <summary>
+        /// Reads an opcode list argument (<c>include</c> or <c>exclude</c>): a comma-separated string or a JSON array.
+        /// An entry is a hex opcode for both directions (<c>A1</c>) or one direction (<c>S&gt;C:A1</c>,
+        /// <c>C&gt;S:A1</c>); the same byte means a different packet in each direction. Returns the entries as
+        /// "dir:XX" keys, or null when the argument is absent or empty.
+        /// </summary>
+        private static HashSet<string> OpcodeListArg(Request req, string key)
+        {
+            object v = Get(req.Args, key);
+            if (v == null) return null;
+            IEnumerable<object> items = v switch
+            {
+                string s => s.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
+                List<object> list => list,
+                _ => new[] { v },
+            };
+
+            var keys = new HashSet<string>();
+            foreach (object item in items)
+            {
+                string text = item as string;
+                string dir = null;
+                object code = item;
+                if (text != null && text.Length > 4 && text[3] == ':')
+                {
+                    dir = text.Substring(0, 3);
+                    code = text.Substring(4);
+                }
+                byte? b = HexByte(code);
+                if (b == null || (dir != null && dir != "C>S" && dir != "S>C"))
+                    throw new OpError("invalid", "args." + key + ": " + item +
+                        " is not an opcode; use hex such as A1, or S>C:A1 / C>S:A1 for one direction");
+                string hex = b.Value.ToString("X2", CultureInfo.InvariantCulture);
+                if (dir != "C>S") keys.Add("S>C:" + hex);
+                if (dir != "S>C") keys.Add("C>S:" + hex);
+            }
+            return keys.Count > 0 ? keys : null;
+        }
+
+        /// <summary>
+        /// Whether a line passes an include and an exclude list (either may be null). Connection events (EVT) always
+        /// pass: they show logins, encryption and disconnects, and there are few of them.
+        /// </summary>
+        private static bool Kept(HashSet<string> include, HashSet<string> exclude, string dir, string opcode)
+        {
+            if (dir == "EVT" || (include == null && exclude == null)) return true;
+            string k = dir + ":" + opcode;
+            return (include == null || include.Contains(k)) && (exclude == null || !exclude.Contains(k));
         }
 
         // ---- capturing ---------------------------------------------------------------------------
@@ -2570,6 +2644,13 @@ namespace OpenDaocTools.Scripts
                         DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out DateTime t) ? t : DateTime.UtcNow;
                     // Keep what happened inside the window, even if the line arrives a moment later.
                     if (time < c.Started || time > (c.Stopped ?? c.Ends)) continue;
+                    if (!Kept(c.Include, c.Exclude, cols[3], cols[5]))
+                    {
+                        string k = cols[3] + ":" + cols[5];
+                        c.Skipped[k] = c.Skipped.TryGetValue(k, out int n) ? n + 1 : 1;
+                        c.SkippedTotal++;
+                        continue;
+                    }
                     if (c.Lines.Count < c.Max) c.Lines.Add(cols);
                     else c.Dropped++;
                 }
@@ -2690,6 +2771,15 @@ namespace OpenDaocTools.Scripts
             ["lines"] = c.Lines.Count,
             ["max"] = c.Max,
             ["dropped"] = c.Dropped,
+            ["include"] = c.Include?.OrderBy(k => k, StringComparer.Ordinal).ToList(),
+            ["exclude"] = c.Exclude?.OrderBy(k => k, StringComparer.Ordinal).ToList(),
+            ["skipped"] = c.SkippedTotal,
+            // Biggest first, with Core's name, so the gaps in the capture are plain.
+            ["skippedByOpcode"] = c.Skipped.OrderByDescending(e => e.Value).Select(e => new Dictionary<string, object>
+            {
+                ["dir"] = e.Key.Substring(0, 3), ["opcode"] = e.Key.Substring(4),
+                ["name"] = OpcodeName(e.Key.Substring(0, 3), e.Key.Substring(4)), ["count"] = e.Value,
+            }).ToList(),
             ["notify"] = c.Notify,
         };
 

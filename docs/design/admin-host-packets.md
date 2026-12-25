@@ -59,8 +59,8 @@ restart. To remove it, delete the file and restart.
 
 | Op | Args | What it does |
 |---|---|---|
-| `packet.capture.start` | `name` (an online player) or `account`, optional `seconds` (60, 1 to 900), `max` (5000 lines, up to 20000), `notify` (true) | Starts a capture; returns its id (`c-` plus 8 hex digits), end time, and `noticeSent` (true if the player was in the world and told at once) |
-| `packet.capture.get` | `id`, optional `from` (0), `limit` (500, up to 5000), `dir` (`C>S`, `S>C` or `EVT`), `opcode` (hex) | Packets from line `from` on, filtered, and `next` to continue from |
+| `packet.capture.start` | `name` (an online player) or `account`, optional `seconds` (60, 1 to 900), `max` (5000 lines, up to 20000), `notify` (true), `include` and `exclude` (opcode lists) | Starts a capture; returns its id (`c-` plus 8 hex digits), end time, and `noticeSent` (true if the player was in the world and told at once) |
+| `packet.capture.get` | `id`, optional `from` (0), `limit` (500, up to 5000), `dir` (`C>S`, `S>C` or `EVT`), `opcode` (hex), `include` and `exclude` (opcode lists) | Packets from line `from` on, filtered, and `next` to continue from |
 | `packet.capture.stop` | `id` | Stops it early; `changed: false` if it had already stopped |
 | `packet.capture.list` | | Every stored capture, and whether Core is tracing at all (`traceOn`) |
 | `packet.capture.delete` | `id`, or `all=true` | Stops and forgets it |
@@ -93,6 +93,15 @@ password and the encryption keys anyway.
 **Limits.** At most 4 captures run at once and 8 are stored. When a 9th starts, the oldest finished
 one is dropped; if none has finished, the start is refused. A finished capture is kept for an hour.
 A capture that reaches `max` keeps counting the packets it drops (`dropped`).
+
+**Choosing opcodes.** In a city about 89% of a capture is S>C `ObjectUpdate` (0xA1), and 5000 lines
+fill in about 6 minutes. `exclude=A1` on `start` leaves those packets out: they aren't stored and
+don't count toward `max`. `include` keeps only the opcodes listed. An entry is a hex opcode for both
+directions (`A1`) or for one (`S>C:A1`, `C>S:A1`), because the same byte is a different packet in
+each direction. A list is comma-separated (`exclude=A1,S>C:DA`) or a JSON array. Connection events
+(`EVT`) are always kept. The capture reports what it left out: `skipped` (the total) and
+`skippedByOpcode` (direction, opcode, Core's name and count, largest first), so the gaps are visible.
+`get` takes the same two lists, to filter what is read back from a capture taken without them.
 
 **Audit.** Start, stop and delete write one audit line each, as the other ops do. So does every
 `get`: it records who read which account's capture and how many packets came back, but not the
@@ -151,6 +160,22 @@ On the lab copy with the headless client.
 | By online name | `noticeSent: true`; a 3 s capture wrote a `start` and an `end` notice line |
 | `notify=false` | No notice, no notice audit line |
 | `packet.send` with `capture=` | Marked the capture as before |
+
+## Tested: choosing opcodes (2026-12-24, lab)
+
+Three captures of one login ran side by side: no filter, `exclude=A1`, and `exclude=A1 max=20`. The
+headless client counted 148 `ObjectUpdate` (0xA1) packets received.
+
+| Check | Result |
+|---|---|
+| No filter | 336 lines, 148 of them S>C 0xA1, 2 `EVT` |
+| `exclude=A1` | 188 lines, none 0xA1, both `EVT`; `skipped: 148`, `skippedByOpcode` `S>C A1 ObjectUpdate 148`. 188 + 148 = 336 |
+| `exclude=A1 max=20` | 20 lines, `dropped: 168`, `skipped: 148`: skipped lines don't count toward `max` |
+| `get exclude=S>C:A1` on the unfiltered capture | 188 lines, none 0xA1 |
+| `get include=S>C:DA` | 27 lines of 0xDA and the 2 `EVT` lines |
+| Lists | `include=A1,S>C:2B,0x16` read as `C>S:16, C>S:A1, S>C:16, S>C:2B, S>C:A1` |
+| Refusals | `ZZ`, `X>C:A1`, `S>C:` (no opcode) and `1FF` |
+| Audit | The start line holds `include` and `exclude` as given |
 
 Not tested: the notice on a retail client, a real client (how it reacts to the opcodes above), a send over a real UDP channel, a
 capture across a zone change, and a `logconfig.xml` reload during a capture.
