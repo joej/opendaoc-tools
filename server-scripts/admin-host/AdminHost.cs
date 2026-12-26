@@ -377,6 +377,10 @@ namespace OpenDaocTools.Scripts
             ["spawn.unboard"] = new OpSpec { Run = SpawnUnboard },
             ["spawn.path"] = new OpSpec { Run = SpawnPath },
             ["spawn.stop"] = new OpSpec { Run = SpawnStop },
+            ["weather.get"] = new OpSpec { Run = WeatherGet },
+            ["weather.start"] = new OpSpec { Run = WeatherStart },
+            ["weather.stop"] = new OpSpec { Run = WeatherStop },
+            ["weather.restart"] = new OpSpec { Run = WeatherRestart },
             ["packet.capture.start"] = new OpSpec { Run = CaptureStart },
             ["packet.capture.get"] = new OpSpec { Run = CaptureGet },
             ["packet.capture.stop"] = new OpSpec { Run = CaptureStop },
@@ -2294,6 +2298,188 @@ namespace OpenDaocTools.Scripts
             catch (Exception ex)
             {
                 log.Error("AdminHost could not write the audit log " + _auditPath, ex);
+            }
+        }
+
+        // ---- weather -----------------------------------------------------------------------------
+        // docs/design/admin-host-weather.md. Core's /weather does the same, but only for the GM's own region.
+
+        // Core's ranges for a random storm (RegionWeather.CreateWeather); a value left out is drawn from these.
+        private const int WeatherWidthMin = 25000, WeatherWidthMax = 90000;
+        private const int WeatherSpeedMin = 100, WeatherSpeedMax = 700;
+        private const int WeatherIntensityMin = 30, WeatherIntensityMax = 110;
+        private const int WeatherDiffusionMin = 16000, WeatherDiffusionMax = 32000;
+
+        /// <summary>
+        /// <c>weather.get</c>: the storm in one region (<c>region</c>, an id) or in an online player's region
+        /// (<c>name</c>, which also says whether the storm covers that player and when it arrives or clears).
+        /// With neither, every region with a storm running.
+        /// </summary>
+        private static object WeatherGet(Request req)
+        {
+            if (OptStringArg(req, "name") != null || req.Args.ContainsKey("region"))
+            {
+                RegionWeather w = WeatherTarget(req, out GamePlayer p);
+                return WeatherInfo(w, p);
+            }
+            var running = new List<object>();
+            foreach (Region r in WorldMgr.GetAllRegions().OrderBy(r => r.ID))
+            {
+                RegionWeather w = GameServer.Instance.WorldManager.WeatherManager[r.ID];
+                if (w != null && w.StartTime != 0) running.Add(WeatherInfo(w, null));
+            }
+            return new Dictionary<string, object> { ["running"] = running };
+        }
+
+        /// <summary>
+        /// <c>weather.start</c>: starts a storm in a region (<c>region</c> or <c>name</c>), replacing any storm there.
+        /// With no other arguments it is Core's random storm, which starts at the region's west edge and can take
+        /// minutes to reach anyone. <c>over=true</c> (with <c>name</c>) centres the storm on that player, so it covers
+        /// them at once. Optional <c>position</c> (X where the storm's front starts), <c>width</c>, <c>speed</c> (game
+        /// units a second, eastward), <c>intensity</c> (0 to 120) and <c>diffusion</c> (fog); each value left out is
+        /// drawn from Core's random range. Everyone in the region sees the change.
+        /// </summary>
+        private static object WeatherStart(Request req)
+        {
+            RegionWeather w = WeatherTarget(req, out GamePlayer p);
+            bool over = BoolArg(req, "over", false);
+            if (over && p == null)
+                throw new OpError("bad_request", "args.over needs args.name (the player to put the storm over)");
+
+            bool custom = over || new[] { "position", "width", "speed", "intensity", "diffusion" }.Any(req.Args.ContainsKey);
+            Dictionary<string, object> before = WeatherInfo(w, p);
+            bool ok;
+            if (!custom)
+                ok = GameServer.Instance.WorldManager.WeatherManager.StartWeather(w.Region.ID);
+            else
+            {
+                (uint minX, uint maxX) = WeatherBounds(w.Region);
+                int width = RangeArg(req, "width", Util.Random(WeatherWidthMin, WeatherWidthMax), 1000, 1000000);
+                // Core divides by the speed it is given (before its own floor of 1), so 0 would throw mid-change.
+                int speed = RangeArg(req, "speed", Util.Random(WeatherSpeedMin, WeatherSpeedMax), 1, 5000);
+                // Core: "above 120 give weird results".
+                int intensity = RangeArg(req, "intensity", Util.Random(WeatherIntensityMin, WeatherIntensityMax), 0, 120);
+                int diffusion = RangeArg(req, "diffusion", Util.Random(WeatherDiffusionMin, WeatherDiffusionMax), 0, ushort.MaxValue);
+                // A player is inside when front - width < X < front: put the front half a width past them.
+                long fallback = over ? (long) p.X + width / 2 : minX;
+                // Past maxX + width the storm's end time wraps around (Core uses unsigned arithmetic).
+                long position = OptIntArg(req, "position") ?? fallback;
+                if (position < 0 || position > (long) maxX + width)
+                    throw new OpError("invalid", "args.position must be 0 to " + ((long) maxX + width) +
+                        " (the region spans X " + minX + " to " + maxX + ", plus the storm's width)");
+                ok = GameServer.Instance.WorldManager.WeatherManager.StartWeather(w.Region.ID, (uint) position, (uint) width,
+                    (ushort) speed, (ushort) diffusion, (ushort) intensity);
+            }
+            if (!ok) throw new OpError("failed", "Core didn't change the weather in region " + w.Region.ID);
+            Dictionary<string, object> after = WeatherInfo(w, p);
+            Audit(req, before, after, after);
+            return after;
+        }
+
+        /// <summary><c>weather.stop</c>: clears the storm in a region (<c>region</c> or <c>name</c>). Core's random
+        /// weather carries on afterwards (by default a 5% chance every 5 minutes).</summary>
+        private static object WeatherStop(Request req)
+        {
+            RegionWeather w = WeatherTarget(req, out GamePlayer p);
+            Dictionary<string, object> before = WeatherInfo(w, p);
+            if (!GameServer.Instance.WorldManager.WeatherManager.StopWeather(w.Region.ID))
+                throw new OpError("failed", "Core didn't stop the weather in region " + w.Region.ID);
+            Dictionary<string, object> after = WeatherInfo(w, p);
+            after["changed"] = (bool) before["running"];
+            Audit(req, before, after, after);
+            return after;
+        }
+
+        /// <summary><c>weather.restart</c>: runs the current storm again from its start position, with the same
+        /// values. Refused when no storm is running (Core would divide by a speed of 0).</summary>
+        private static object WeatherRestart(Request req)
+        {
+            RegionWeather w = WeatherTarget(req, out GamePlayer p);
+            if (w.StartTime == 0)
+                throw new OpError("not_running", "no storm is running in region " + w.Region.ID + "; use weather.start");
+            Dictionary<string, object> before = WeatherInfo(w, p);
+            if (!GameServer.Instance.WorldManager.WeatherManager.RestartWeather(w.Region.ID))
+                throw new OpError("failed", "Core didn't restart the weather in region " + w.Region.ID);
+            Dictionary<string, object> after = WeatherInfo(w, p);
+            Audit(req, before, after, after);
+            return after;
+        }
+
+        /// <summary>The region's weather from <c>region</c> (an id) or <c>name</c> (an online player, returned in
+        /// <paramref name="player"/>). Dungeons and regions without zones have no weather.</summary>
+        private static RegionWeather WeatherTarget(Request req, out GamePlayer player)
+        {
+            bool hasName = OptStringArg(req, "name") != null, hasRegion = req.Args.ContainsKey("region");
+            if (hasName == hasRegion)
+                throw new OpError("bad_request", "give args.name (an online player) or args.region (a region id)");
+            Region region;
+            if (hasName)
+            {
+                player = OnlinePlayer(req);
+                region = player.CurrentRegion;
+            }
+            else
+            {
+                player = null;
+                int id = OptIntArg(req, "region") ?? throw new OpError("invalid", "args.region must be a region id");
+                region = id is >= 0 and <= ushort.MaxValue ? WorldMgr.GetRegion((ushort) id) : null;
+                if (region == null) throw new OpError("not_found", "no region " + id);
+            }
+            return GameServer.Instance.WorldManager.WeatherManager[region.ID]
+                ?? throw new OpError("not_found", "region " + region.ID + " (" + region.Description +
+                    ") has no weather: dungeons and regions without zones have none");
+        }
+
+        /// <summary>The X span the weather crosses, as Core computes it (RegionWeather's constructor).</summary>
+        private static (uint minX, uint maxX) WeatherBounds(Region r) =>
+            ((uint) Math.Max(0, r.Zones.Min(z => z.XOffset)), (uint) Math.Max(0, r.Zones.Max(z => z.XOffset + z.Width)));
+
+        /// <summary>
+        /// The storm's state: its values, where its front is now (<c>front</c>; it covers X from <c>front - width</c>
+        /// to <c>front</c>), and the seconds left. With a player: their X, whether the storm covers them, and the
+        /// seconds until it arrives or clears.
+        /// </summary>
+        private static Dictionary<string, object> WeatherInfo(RegionWeather w, GamePlayer p)
+        {
+            (uint minX, uint maxX) = WeatherBounds(w.Region);
+            long now = DOL.GS.Scheduler.SimpleScheduler.Ticks;
+            var info = new Dictionary<string, object>
+            {
+                ["region"] = (int) w.Region.ID,
+                ["regionName"] = w.Region.Description,
+                ["minX"] = minX,
+                ["maxX"] = maxX,
+                ["running"] = w.StartTime != 0,
+            };
+            if (w.StartTime == 0) return Player(info);
+
+            long front = w.CurrentPosition(now);
+            info["position"] = w.Position;
+            info["front"] = front;
+            info["width"] = w.Width;
+            info["speed"] = w.Speed;
+            info["intensity"] = w.Intensity;
+            info["diffusion"] = w.FogDiffusion;
+            info["durationSeconds"] = w.Duration / 1000;
+            info["remainingSeconds"] = Math.Max(0, (w.DueTime - now) / 1000);
+            return Player(info);
+
+            Dictionary<string, object> Player(Dictionary<string, object> d)
+            {
+                if (p == null) return d;
+                var me = new Dictionary<string, object> { ["name"] = p.Name, ["x"] = p.X };
+                if (w.StartTime != 0)
+                {
+                    long f = w.CurrentPosition(now), x = p.X;
+                    bool inside = x > f - w.Width && x < f;
+                    me["inStorm"] = inside;
+                    // The band moves east (X rising) at speed units a second.
+                    if (!inside && x >= f) me["arrivesInSeconds"] = (x - f) / w.Speed;
+                    // Covered until the band's back edge (front - width) passes them.
+                    if (inside) me["clearsInSeconds"] = (x - (f - w.Width)) / w.Speed;
+                }
+                d["player"] = me;
+                return d;
             }
         }
 

@@ -42,8 +42,9 @@ serve rather than here.
   [docs/design/admin-host-spawns.md](docs/design/admin-host-spawns.md),
   [docs/design/admin-host-moderation.md](docs/design/admin-host-moderation.md),
   [docs/design/admin-host-privilege.md](docs/design/admin-host-privilege.md),
-  [docs/design/admin-host-packets.md](docs/design/admin-host-packets.md) and
-  [docs/design/admin-host-properties.md](docs/design/admin-host-properties.md).
+  [docs/design/admin-host-packets.md](docs/design/admin-host-packets.md),
+  [docs/design/admin-host-properties.md](docs/design/admin-host-properties.md) and
+  [docs/design/admin-host-weather.md](docs/design/admin-host-weather.md).
 - [`server-scripts/admin-host-test/`](server-scripts/admin-host-test/) — `AdminHostPackets.cs`, for
   test servers only: sends a crafted server packet to an online player, which can crash its client.
   Design and test results: [docs/design/admin-host-packets.md](docs/design/admin-host-packets.md).

@@ -34,6 +34,7 @@ Run it as the server's user, on the server's machine; the socket is mode 0600.
     adminctl.py packet.capture.get id=c-1a2b3c4d 'dir=S>C' opcode=12                     # also include=/exclude= lists
     adminctl.py packet.send name=LabChar opcode=D5 body=0x capture=c-1a2b3c4d                # test servers only
     adminctl.py cache.reload what=item id=0_Demon_Bound_Bracelet
+    adminctl.py weather.start name=LabChar over=true                                      # a storm over that player now; weather.get/stop/restart
     adminctl.py server.property.get category=registry                                       # or key=..., match=...; none: categories
     adminctl.py server.property.set key=xp_rate value=2 reason="double XP weekend"
     adminctl.py --arg-file value=~/new_token server.property.set key=registry_token reason="new token"  # secrets: from a file

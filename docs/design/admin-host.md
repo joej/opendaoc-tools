@@ -109,6 +109,7 @@ fields copy their property when their class loads, so `Properties.Refresh()` nev
   since 2026-12-10 ([packets](admin-host-packets.md)). Sending a crafted packet: a separate test-only
   script, same doc.
 - Reading and changing server properties since 2026-12-13 ([properties](admin-host-properties.md)).
+- Weather in any region (show, start, stop, restart) since 2026-12-25 ([weather](admin-host-weather.md)).
 - The HTTP front for web tools, and any non-loopback access.
 - Staging-diff apply (gap 3).
 
